@@ -320,8 +320,12 @@ def _model_alpha(geo: E.Geometry, box) -> np.ndarray:
 
 
 def remove(rgb: np.ndarray, geo: E.Geometry, seam: float = 1.0, match: bool = True,
-           info: dict | None = None) -> np.ndarray:
-    """Return a copy of ``rgb`` (uint8 HxWx3) with the sparkle removed."""
+           info: dict | None = None, white=255.0, edge_blur: float = 0.0,
+           alpha: np.ndarray | None = None) -> np.ndarray:
+    """Return a copy of ``rgb`` (uint8 HxWx3) with the sparkle removed.
+
+    ``white``: level the logo blends towards (scalar or one value per RGB
+    channel).  255 for still images; videos measure it (see video.py)."""
     H, W = rgb.shape[:2]
     s = geo.size
     margin = max(10, int(s * 0.3))
@@ -331,14 +335,21 @@ def remove(rgb: np.ndarray, geo: E.Geometry, seam: float = 1.0, match: bool = Tr
     T = E.render_alpha(E.Templates.get().template(geo.variant), geo.x, geo.y, s, *box)
     pl = D.plateau_of(geo.variant)
     k = float(geo.strength)
-    a = np.clip(_model_alpha(geo, box) * k, 0.0, A_MAX)
+    if alpha is not None and alpha.shape == rgb.shape[:2]:
+        am = alpha[by:by + bh, bx:bx + bw]   # alpha map calibrated on a video (k = 1, whole frame grid), v3.5
+    else:
+        am = _model_alpha(geo, box)
+        if edge_blur > 0:              # softer logo edge (measured on videos, v3.5)
+            am = cv2.GaussianBlur(am, (0, 0), edge_blur)
+    a = np.clip(am * k, 0.0, A_MAX)
 
     # ---- reverse blend; colour planes with the codec's chroma blur
-    res = (patch - a[..., None] * 255.0) / (1.0 - a[..., None])
+    wv = np.asarray(white, np.float32).reshape(-1)[:3] if np.ndim(white) else np.float32(white)
+    res = (patch - a[..., None] * wv) / (1.0 - a[..., None])
     sg = fit_chroma_sigma(patch, a, _band(T, s))
     if sg > 0:
         ab = np.clip(cv2.GaussianBlur(a, (0, 0), sg), 0, A_MAX)[..., None]
-        res2 = (patch - ab * 255.0) / (1.0 - ab)
+        res2 = (patch - ab * wv) / (1.0 - ab)
         y1, _, _ = E.rgb_to_ycc(res)
         _, cb2, cr2 = E.rgb_to_ycc(res2)
         res = E.ycc_to_rgb(y1, cb2, cr2)

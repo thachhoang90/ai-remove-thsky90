@@ -385,6 +385,14 @@ class FrameRemover:
             k0 = D.NOMINAL_K.get(D.prior_ratio(geo.x, geo.y, geo.size, W, H))
             self.k0 = float(k0 if k0 is not None else np.clip(geo.strength, 0.3, 1.3))
             T = E.render_alpha(E.Templates.get().variants["v1"], geo.x, geo.y, geo.size, *self.rbox)
+            self.A_tpl = T
+            self.A_vote = T
+            self.pl = D.plateau_of("v1")
+            self.eblur = 0.0                       # extra softness of the logo edge (measured, v3.5)
+            self.d_vote = D.stride_for(geo.size)
+            self.beta = 0.0                        # edge sharpness (measured, v3.5)
+            self.white = 255.0                     # RGB level the logo blends to (measured, v3.5)
+            self.white_rgb = (255.0, 255.0, 255.0)
             self.mask = cv2.dilate((T > 0.002).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
             self.mask_c = cv2.resize(self.mask.astype(np.uint8), (self.rbox[2] // 2, self.rbox[3] // 2),
                                      interpolation=cv2.INTER_AREA) > 0
@@ -404,20 +412,255 @@ class FrameRemover:
                           v[y0 // 2:(y0 + h) // 2, x0 // 2:(x0 + w) // 2], self.full)
 
     def strength(self, rgb: np.ndarray):
-        """Logo strength on one frame (outline vote on the RGB patch) and its trust."""
+        """Logo strength on one frame (outline vote on the RGB patch, with the
+        measured white level) and how much the frame can be trusted."""
         from . import detect as D
         lx, ly, s = self.local
-        v = D.vote_at(D.planes_of(rgb), lx, ly, s, rgb.shape[1], rgb.shape[0])
+        v = D.vote(D.planes_of(rgb), self.A_vote, self.d_vote, white=self.white,
+                   center=(lx + s / 2.0, ly + s / 2.0))
         return (float(v.k), float(v.inlier)) if v.n >= 60 else (float("nan"), 0.0)
 
-    def clamp(self, k: float) -> float:
-        """0 when the frame carries no logo (covered by an overlay), otherwise
-        the measured strength kept within 15 % of the nominal one."""
-        if not np.isfinite(k):
-            return self.k0
-        if k < 0.4 * self.k0:
-            return 0.0
-        return float(np.clip(k, 0.85 * self.k0, 1.15 * self.k0))
+    def _deep_index(self):
+        """Index pairs (p deep inside the flat part of the logo, q clearly
+        outside it, d = 6-12 px apart along 8 directions), plus one more pixel
+        on each side to check that the picture is calm there.  Computed once."""
+        if getattr(self, "_didx", None) is not None:
+            return self._didx
+        from . import detect as D
+        T = self.A_tpl
+        h, w = T.shape
+        am = float(T.max())
+        deep = cv2.erode((T >= 0.9 * am).astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        far = cv2.dilate((T > 0.002).astype(np.uint8), np.ones((5, 5), np.uint8)) == 0
+        Y, X = np.nonzero(deep)
+        P, Q, P2, Q2 = [], [], [], []
+        for uy, ux in D.DIRS:
+            for sg in (1, -1):
+                ey, ex = uy * sg, ux * sg
+                for d in (6, 8, 10, 12):
+                    yq, xq, yq2, xq2 = Y + d * ey, X + d * ex, Y + (d + 2) * ey, X + (d + 2) * ex
+                    yp2, xp2 = Y - 2 * ey, X - 2 * ex
+                    ok = ((yq2 >= 0) & (yq2 < h) & (xq2 >= 0) & (xq2 < w) & (yp2 >= 0) & (yp2 < h)
+                          & (xp2 >= 0) & (xp2 < w))
+                    ok[ok] &= far[yq[ok], xq[ok]] & far[yq2[ok], xq2[ok]]
+                    P.append(Y[ok] * w + X[ok]); Q.append(yq[ok] * w + xq[ok])
+                    P2.append(yp2[ok] * w + xp2[ok]); Q2.append(yq2[ok] * w + xq2[ok])
+        cat = np.concatenate
+        self._didx = (cat(P), cat(Q), cat(P2), cat(Q2), T.ravel()[cat(P)])
+        return self._didx
+
+    def _plateau_pairs(self, P):
+        """Calm (inside, outside) pixel pairs from the flat interior of the logo:
+        (luma outside, (luma inside - outside) / A, the same per RGB channel,
+        RGB outside).  They obey  (I_in - I_out) / A = k * (white - I_out)
+        and - unlike the outline vote - do not depend on how soft the logo
+        edge is in the video (codec), so they give the true strength."""
+        ip_, iq_, ip2_, iq2_, ap = self._deep_index()
+        F = P.reshape(-1, 3).astype(np.float32)
+        L = 0.299 * F[:, 0] + 0.587 * F[:, 1] + 0.114 * F[:, 2]
+        lp, lq = L[ip_], L[iq_]
+        ok = (np.abs(lq - L[iq2_]) < 6) & (np.abs(lp - L[ip2_]) < 6)
+        a = ap[ok]
+        return (lq[ok], (lp[ok] - lq[ok]) / a,
+                (F[ip_[ok]] - F[iq_[ok]]) / a[:, None], F[iq_[ok]])
+
+    def set_white(self, crops) -> None:
+        """Measure the level the logo blends towards from patches of the clip.
+
+        The plateau pairs follow a straight line over the different
+        backgrounds of the clip whose zero crossing is the white level.  Veo /
+        Gemini clips blend to ~248-253 rather than 255; assuming 255 leaves a
+        faint mark whose strength depends on how bright the background is
+        (edges of buttons, text...).  250 is used without enough evidence."""
+        parts = [self._plateau_pairs(P) for P in crops]
+        x = np.concatenate([p[0] for p in parts]) if parts else np.zeros(0)
+        y = np.concatenate([p[1] for p in parts]) if parts else np.zeros(0)
+        self.white, self.white_rgb = 250.0, (250.0, 250.0, 250.0)
+        if len(x) < 150 or np.percentile(x, 95) - np.percentile(x, 5) < 60 or np.percentile(x, 95) < 120:
+            return
+        A = np.vstack([x, np.ones_like(x)]).T
+        wts = np.ones_like(x)
+        for _ in range(15):                        # robust (IRLS) straight-line fit
+            c = np.linalg.lstsq(A * wts[:, None], y * wts, rcond=None)[0]
+            r = y - A @ c
+            sd = 1.4826 * float(np.median(np.abs(r))) + 1e-3
+            wts = 1.0 / np.maximum(np.abs(r) / (2 * sd), 1.0)
+        k = -float(c[0])
+        if not (0.15 < k < 1.6):
+            return
+        wl = float(c[1]) / k
+        if not (238.0 <= wl <= 262.0):
+            return
+        dif = np.concatenate([p[2] for p in parts])
+        out = np.concatenate([p[3] for p in parts])
+        good = wts > 0.5
+        wc = [float(np.median(dif[good, i] / k + out[good, i])) for i in range(3)]
+        self.white = wl
+        self.white_rgb = tuple(float(np.clip(v, wl - 4, wl + 4)) for v in wc)
+
+    def _edge_alpha(self, beta: float, blur: float):
+        A = self.A_tpl
+        if beta:
+            A = np.maximum(A + beta * (A - cv2.GaussianBlur(A, (0, 0), E.SHARP_SIGMA)), 0.0)
+        if blur > 0:
+            A = cv2.GaussianBlur(A, (0, 0), blur)
+        return A
+
+    def fit_edge(self, crops) -> None:
+        """Edge softness of the logo in this clip (v3.5).
+
+        The outline vote measures the strength from the step across the logo
+        edge, the plateau pairs from the flat interior.  With the right edge
+        model both agree; with a template edge that is sharper than the logo
+        in the video, the vote reads ~10 % low and a dull star stays behind
+        (too soft: the opposite).  The model whose vote matches the plateau
+        strength best, frame by frame, is used for this clip."""
+        from . import detect as D
+        lx, ly, s = self.local
+        c = (lx + s / 2.0, ly + s / 2.0)
+        # neighbouring frames share the opacity: pool their plateau pairs
+        chunks = []
+        for i in range(0, len(crops), 8):
+            part = crops[i:i + 8]
+            pp = [self._plateau_pairs(P) for P in part]
+            x = np.concatenate([q[0] for q in pp])
+            y = np.concatenate([q[1] for q in pp])
+            if len(x) < 25:
+                continue
+            kp = float(np.median(y / np.maximum(self.white - x, 8.0)))
+            if 0.15 < kp < 1.8:
+                chunks.append(([D.planes_of(P) for P in part[::2]], kp))
+        if len(chunks) < 4:
+            return
+        chunks = chunks[::max(1, len(chunks) // 24)]
+        best = None
+        for beta, blur in ((0.6, 0.0), (0.3, 0.0), (0.0, 0.0), (0.0, 0.35), (0.0, 0.6), (0.0, 0.85), (0.0, 1.1)):
+            A = self._edge_alpha(beta, blur)
+            ratios = []
+            for plist, kp in chunks:
+                ks = []
+                for pls in plist:
+                    v = D.vote(pls, A, self.d_vote, white=self.white, center=c)
+                    if v.n >= 60 and v.inlier >= 0.3 and np.isfinite(v.k) and v.k > 0.05:
+                        ks.append(v.k)
+                if ks:
+                    ratios.append(float(np.median(ks)) / kp)
+            if len(ratios) >= 4:
+                err = abs(np.log(float(np.median(ratios))))
+                if best is None or err < best[0] - 0.005:
+                    best = (err, beta, blur, A)
+        if best is not None:
+            _, self.beta, self.eblur, self.A_vote = best
+
+    def _match_grain(self, out: np.ndarray, k: float) -> np.ndarray:
+        """The reverse blend divides by (1 - a): codec noise inside the logo is
+        amplified ~1.4-2x and the star area "boils" during playback.  An
+        edge-preserving filter, blended in by exactly the share of extra noise
+        (= a), brings the grain back to the level of the surroundings;
+        textures and edges above the noise level stay untouched."""
+        if not getattr(self, "grain", True):
+            return out
+        a = np.clip(self.A_vote * k, 0.0, 0.92)
+        h, w = a.shape
+        if out.shape[:2] != (h, w):
+            return out
+        sm = cv2.bilateralFilter(out, 5, 9.0, 1.5)
+        wgt = np.clip(1.2 * a, 0.0, 0.7)[..., None]
+        return np.clip(out.astype(np.float32) * (1 - wgt) + sm.astype(np.float32) * wgt + 0.5, 0, 255).astype(np.uint8)
+
+    def alpha_for(self, k: float):
+        """(alpha map or None, extra edge blur) for a frame of strength k: the
+        calibrated map of the logo group whose strength is nearest (clips
+        joined from generations with different logos), else the clip's map."""
+        groups = getattr(self, "groups", None)
+        if groups:
+            c, A = min(groups, key=lambda gr: abs(np.log(max(k, 1e-3) / gr[0])))
+            return A, 0.0
+        if getattr(self, "outline_corr", 0.0) > 0:
+            return self.A_vote, 0.0
+        return None, self.eblur
+
+    def calibrate_outline(self, crops, ks) -> None:
+        """Fine-tune the logo outline from the clip itself (v3.5).
+
+        The logo stands still while the picture moves: after the reverse blend
+        every frame shows the same small error along the outline (where the
+        encoder rendered the edge differently from the template), on top of
+        changing picture content.  For each outline pixel the alpha error that
+        would make it continue its surroundings is measured on many frames;
+        the per-pixel median over time is that fixed error - edges of the
+        picture passing by do not survive the median.  The alpha map is
+        corrected by it (relative to the strength, so it holds in every scene)."""
+        from . import restore as R
+        T, A = self.A_tpl, self.A_vote
+        u, seam, outside, inside = R.seam_regions(T, self.pl)
+        band = seam > 0
+        if band.sum() < 16:
+            return
+        wv = np.asarray(self.white_rgb, np.float32)
+        rel, wts = [], []
+        for P, k in zip(crops, ks):
+            if not (np.isfinite(k) and k > 0.2):
+                continue
+            a = np.clip(A * k, 0.0, 0.92)[..., None]
+            res = (P.astype(np.float32) - a * wv) / (1.0 - a)
+            vo, vi, wo = R.cross_seam(res, u, outside, inside)
+            pred = vo * wo + vi * (1.0 - wo)
+            hr = wv - pred
+            da = -((res - pred) * hr).sum(2) / np.maximum((hr * hr).sum(2), 300.0) * (1.0 - a[..., 0])
+            calm = np.abs(vo - vi).max(2) < 18.0              # both sides of the outline agree
+            rel.append(np.where(calm & band, np.clip(da / k, -0.3, 0.3), np.nan))
+        if len(rel) < 12:
+            return
+        rel = np.array(rel)
+        cnt = np.isfinite(rel).sum(0)
+        with np.errstate(all="ignore"):
+            med = np.nanmedian(rel, axis=0)
+            mad = np.nanmedian(np.abs(rel - med[None]), axis=0)
+        ok = band & (cnt >= 8)
+        # keep only corrections that are clearly consistent over time
+        sure = np.clip((np.abs(np.nan_to_num(med)) / (1.4826 * np.nan_to_num(mad, nan=1.0) / np.sqrt(np.maximum(cnt, 1)) + 0.004) - 2.0) / 2.0, 0.0, 1.0)
+        corr = np.where(ok, np.clip(np.nan_to_num(med), -0.15, 0.15) * sure, 0.0).astype(np.float32)
+        corr = cv2.GaussianBlur(corr, (0, 0), 0.6) * band
+        self.outline_corr = float(np.abs(corr).max())
+        self.A_vote = np.maximum(A + corr, 0.0).astype(np.float32)
+        if self.outline_corr <= 0:
+            self.outline_corr = 1e-6                     # A_vote holds the edge model: use it as is
+
+    def calibrate(self, frames, cs_raw, ts, fps: float):
+        """Edge model, strength factor and outline correction for a set of
+        frames that share one logo (indices into ``frames``).  Returns the
+        frame strengths measured with the calibrated model."""
+        idx = sorted(frames)
+        sample = [frames[i] for i in idx[::max(1, len(idx) // 360)]]
+        self.fit_edge(sample)
+        win = max(8, int(round(fps)))
+        kv_all = {i: self.strength(frames[i]) for i in idx}
+        ratios = []
+        for a0 in range(0, len(idx), win):
+            part = idx[a0:a0 + win]
+            kp = self.plateau_k([frames[i] for i in part])
+            kv = [kv_all[i][0] for i in part if np.isfinite(kv_all[i][0]) and kv_all[i][1] >= 0.3]
+            if np.isfinite(kp) and len(kv) >= 3 and np.median(kv) > 0.05:
+                ratios.append(kp / float(np.median(kv)))
+        fac = float(np.clip(np.median(ratios), 0.9, 1.3)) if len(ratios) >= 3 else 1.0
+        self.k_factor = fac
+        ks = {i: kv_all[i][0] * fac for i in idx}
+        sel = [i for i in idx[::max(1, len(idx) // 240)] if np.isfinite(ks[i]) and kv_all[i][1] >= 0.3]
+        try:
+            self.calibrate_outline([frames[i] for i in sel], [ks[i] for i in sel])
+        except Exception:  # noqa: BLE001
+            pass
+        return {i: (ks[i], kv_all[i][1]) for i in idx}
+
+    def plateau_k(self, crops) -> float:
+        """Strength from the flat interior, pooled over a few frames (nan if too little evidence)."""
+        pp = [self._plateau_pairs(P) for P in crops]
+        x = np.concatenate([q[0] for q in pp]) if pp else np.zeros(0)
+        if len(x) < 40:
+            return float("nan")
+        y = np.concatenate([q[1] for q in pp])
+        return float(np.median(y / np.maximum(self.white - x, 8.0)))
 
     def __call__(self, y: np.ndarray, u: np.ndarray, v: np.ndarray, k: float | None = None):
         bx, by, bw, bh = self.box
@@ -436,12 +679,14 @@ class FrameRemover:
         rgb = self.patch_rgb(y, u, v)
         if k is None:                                    # single frame (preview): measure it here
             kk, tr = self.strength(rgb)
-            k = self.clamp(kk) if tr >= 0.25 else self.k0
+            k = float(np.clip(kk * getattr(self, "k_factor", 1.0), 0.3, 1.5)) if (tr >= 0.3 and np.isfinite(kk)) else self.k0
         if k <= 0:
             return                                       # no logo on this frame
         lx, ly, s = self.local
-        g = E.Geometry(lx, ly, s, strength=float(k), variant="v1", sharp=float(self.geo.sharp or 0.0), found=True)
-        out = R.remove(rgb, g, self.seam).astype(np.float32)
+        g = E.Geometry(lx, ly, s, strength=float(k), variant="v1", sharp=float(self.beta), found=True)
+        A, eb = self.alpha_for(k)
+        out = R.remove(rgb, g, self.seam, white=self.white_rgb, edge_blur=eb, alpha=A)
+        out = self._match_grain(out, k).astype(np.float32)
         Y2, U2, V2 = rgb_to_yuv(out, self.full)
         x0, y0, w, h = self.rbox
         ys = y[y0:y0 + h, x0:x0 + w]
@@ -454,24 +699,29 @@ class FrameRemover:
 
 def scene_scales(src: str, info: VideoInfo, remover: "FrameRemover", cancel=None,
                  progress=None, window_s: float = 0.5) -> np.ndarray | None:
-    """Logo strength for every frame (v3.2); 0 = no logo on that frame.
+    """Logo strength for every frame (v3.5); 0 = no logo on that frame.
 
-    The strength is measured on each frame by outline voting and stabilised:
-    scene cuts are detected and values are never mixed across a cut; reliable
-    frames keep (a short median around) their own value, the others take the
-    trust-weighted median of their scene.  Frames where the logo is covered
-    (overlay, title card) measure ~0 and are left untouched."""
+    1. the patch around the logo is read for the whole clip; scene cuts are
+       found on the way (abrupt change of the patch);
+    2. the white level the logo blends to is measured (FrameRemover.set_white);
+    3. the strength is measured on each frame by outline voting;
+    4. each scene gets its own robust strength - clips joined from several
+       generations can carry logos of different opacity (e.g. ~0.6 and ~1.0),
+       so there is no clamp to a nominal value any more;
+    5. per frame: a short trust-weighted median inside the scene, kept within
+       12 % of the scene value (no flicker); frames / scenes where the logo
+       is covered (strength ~0) are left untouched."""
     if remover.method != "alpha":
         return None
     x0, y0, bw, bh = remover.rbox
-    total = info.frames
-    step = max(1, total // 3000)         # very long clips: measure a subset
+    total = max(1, info.frames)
+    keep = max(1, int(np.ceil(total / 1500)))      # frames measured (long clips: a subset)
     proc = popen([ffmpeg_path(), "-v", "error", "-i", src, "-an", "-sn", "-dn",
                   "-fps_mode", "cfr", "-r", info.fps_str,
                   "-vf", f"crop={bw}:{bh}:{x0}:{y0}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                  stdout=__import__("subprocess").PIPE, stderr=__import__("subprocess").DEVNULL)
     fbb = bw * bh * 3
-    cs, ts, seg = [], [], []
+    store, seg = {}, []
     n, cur, prev = 0, 0, None
     try:
         while True:
@@ -480,58 +730,118 @@ def scene_scales(src: str, info: VideoInfo, remover: "FrameRemover", cancel=None
             buf = proc.stdout.read(fbb)
             if not buf or len(buf) < fbb:
                 break
-            if n % step:
-                cs.append(np.nan)
-                ts.append(0.0)
-                seg.append(cur)
-                n += 1
-                continue
             P = np.frombuffer(buf, np.uint8).reshape(bh, bw, 3)
-            lum = P[..., 1].astype(np.float32)
-            if prev is not None and float(np.mean(np.abs(lum - prev))) > 14.0:
-                cur += 1                 # scene cut (or a very abrupt change)
-            prev = lum
-            c, tr = remover.strength(P)
-            cs.append(c)
-            ts.append(tr)
+            # v3.5: no scene segmentation on the small patch - fast motion made
+            # every frame look like a cut, which threw away the per-frame
+            # strength.  Robust windows follow real changes of opacity anyway.
             seg.append(cur)
+            if n % keep == 0:
+                store[n] = P.copy()
             n += 1
-            if progress and n % 25 == 0:
-                progress(min(0.15, 0.15 * n / max(total, 1)), "Đang đo độ mờ theo cảnh…")
+            if progress and n % 50 == 0:
+                progress(min(0.08, 0.08 * n / total), "Đang đọc vùng logo…")
     finally:
         proc.stdout.close()
         proc.kill()
         proc.wait()
-    if not cs:
+    if not store:
         return None
-    cs, ts, seg = np.array(cs), np.array(ts), np.array(seg)
-    N = len(cs)
+    idx = sorted(store)
+    sample = [store[i] for i in idx[::max(1, len(idx) // 360)]]
+    remover.set_white(sample)
+    remover.fit_edge(sample)
+    N = len(seg)
+    cs, ts = np.full(N, np.nan), np.zeros(N)
+    for j, i in enumerate(idx):
+        if cancel and cancel():
+            raise Cancelled()
+        cs[i], ts[i] = remover.strength(store[i])
+        if progress and j % 25 == 0:
+            progress(0.08 + 0.07 * j / len(idx), "Đang đo độ mờ logo theo cảnh…")
+    seg = np.array(seg)
+    # Calibration (v3.5): edge softness, true strength level (flat interior vs
+    # outline vote) and the outline itself, measured on the clip.  Clips joined
+    # from different generations can carry two different logos (e.g. strength
+    # ~0.6 and ~1.0): such groups are detected and calibrated separately.
+    base = (remover.A_vote.copy(), remover.beta, remover.eblur)
+    ok0 = np.isfinite(cs) & (ts >= 0.3) & (cs > 0.1)
+    group = np.zeros(N, np.int32)
+    ngroups = 1
+    if ok0.sum() >= 40:
+        lk = np.log(cs[ok0])
+        c1, c2 = np.percentile(lk, 20), np.percentile(lk, 80)
+        for _ in range(12):
+            lab = np.abs(lk - c2) < np.abs(lk - c1)
+            if lab.all() or not lab.any():
+                break
+            c1, c2 = lk[~lab].mean(), lk[lab].mean()
+        frac = lab.mean() if lab.size else 0.0
+        if np.exp(c2 - c1) > 1.35 and 0.12 < frac < 0.88 and min(lab.sum(), (~lab).sum()) >= 20:
+            ngroups = 2
+            meas = np.where(ok0)[0]
+            hi = meas[lab]
+            # every frame takes the group of the nearest reliably measured frame
+            near = np.searchsorted(meas, np.arange(N)).clip(0, len(meas) - 1)
+            prv = (near - 1).clip(0, len(meas) - 1)
+            pick = np.where(np.abs(meas[prv] - np.arange(N)) < np.abs(meas[near] - np.arange(N)), prv, near)
+            group = np.isin(meas[pick], hi).astype(np.int32)
+    groups = []
+    for gi in range(ngroups):
+        remover.A_vote, remover.beta, remover.eblur = base[0].copy(), base[1], base[2]
+        remover.outline_corr = 0.0
+        fr = {i: store[i] for i in idx if group[i] == gi}
+        if len(fr) < 6:
+            continue
+        res = remover.calibrate(fr, cs, ts, info.fps)
+        for i, (k, tr) in res.items():
+            cs[i], ts[i] = k, tr
+        good_g = [res[i][0] for i in res if np.isfinite(res[i][0]) and res[i][1] >= 0.3]
+        groups.append((float(np.median(good_g)) if good_g else remover.k0, remover.A_vote.copy()))
+    remover.groups = groups if len(groups) == 2 else None
+    remover.n_groups = len(groups)
 
     def wmed(c, w):
         o = np.argsort(c)
         cw = np.cumsum(w[o])
         return float(c[o][np.searchsorted(cw, cw[-1] / 2)])
 
-    good = np.isfinite(cs) & (ts >= 0.25)
+    good = np.isfinite(cs) & (ts >= 0.3) & (cs > -0.5) & (cs < 2.0)
     glob = wmed(cs[good], ts[good] ** 2) if good.sum() >= 3 else remover.k0
+    if not (0.3 <= glob <= 1.5):
+        glob = remover.k0
     seg_val = {}
     for sgn in np.unique(seg):
         m = good & (seg == sgn)
-        seg_val[int(sgn)] = wmed(cs[m], ts[m] ** 2) if m.sum() >= 2 else None
+        v = wmed(cs[m], ts[m] ** 2) if m.sum() >= 3 else glob
+        if v < 0.35 * glob:
+            v = 0.0                                  # the logo is covered in this scene
+        seg_val[int(sgn)] = float(np.clip(v, 0.0, 1.5))
     half = max(3, int(round(info.fps * window_s)))
+    wide = max(half, int(round(info.fps * 2.0)))
     out = np.zeros(N, np.float32)
     for i in range(N):
-        h = 2 if (good[i] and ts[i] >= 0.5) else half
-        lo, hi = max(0, i - h), min(N, i + h + 1)
+        sv = seg_val[int(seg[i])]
+        if sv <= 0:
+            continue
+        # the local value (+-2 s inside the scene) follows changes of the logo
+        # opacity that come without a visible cut (joined generations)
+        lo, hi = max(0, i - wide), min(N, i + wide + 1)
         m = good[lo:hi] & (seg[lo:hi] == seg[i])
-        if m.sum() >= 2:
-            k = wmed(cs[lo:hi][m], ts[lo:hi][m] ** 2)
-        elif seg_val[int(seg[i])] is not None:
-            k = seg_val[int(seg[i])]
-        else:
-            k = glob
-        out[i] = remover.clamp(k)
-    return out
+        ref = wmed(cs[lo:hi][m], ts[lo:hi][m] ** 2) if m.sum() >= 4 else sv
+        if ref < 0.35 * glob:
+            continue                                  # logo covered here
+        lo, hi = max(0, i - half), min(N, i + half + 1)
+        m = good[lo:hi] & (seg[lo:hi] == seg[i])
+        k = wmed(cs[lo:hi][m], ts[lo:hi][m] ** 2) if m.sum() >= 2 else ref
+        if good[i] and ts[i] >= 0.5 and cs[i] < 0.35 * ref:
+            continue                                  # logo covered on this very frame
+        out[i] = float(np.clip(k, 0.88 * ref, 1.12 * ref))
+    # gentle temporal smoothing inside scenes (no pumping of the restoration)
+    sm = out.copy()
+    for i in range(1, N - 1):
+        if out[i] > 0 and seg[i - 1] == seg[i] == seg[i + 1] and out[i - 1] > 0 and out[i + 1] > 0:
+            sm[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1]
+    return sm
 
 
 def preview_pair(path: str, t: float, geo: E.Geometry, info: VideoInfo | None = None,
@@ -543,7 +853,23 @@ def preview_pair(path: str, t: float, geo: E.Geometry, info: VideoInfo | None = 
     before = yuv_to_rgb(y, u, v, full)
     if geo is not None and geo.size > 0:
         H, W = y.shape
-        FrameRemover(geo, W, H, _white_y(info), method, full_range=full)(y, u, v)
+        rem = FrameRemover(geo, W, H, _white_y(info), method, full_range=full)
+        if rem.method == "alpha":                     # same white level as the final render
+            try:
+                crops = []
+                for tt in np.linspace(0, max(0.0, info.duration - 0.2), 8):
+                    yy, uu, vv = grab_yuv(path, float(tt), info)
+                    crops.append(rem.patch_rgb(yy, uu, vv))
+                rem.set_white(crops)
+                rem.fit_edge(crops)
+                kv = [rem.strength(c)[0] for c in crops]
+                kv = [k for k in kv if np.isfinite(k) and k > 0.05]
+                kp = rem.plateau_k(crops)
+                if kv and np.isfinite(kp):
+                    rem.k_factor = float(np.clip(kp / float(np.median(kv)), 0.9, 1.3))
+            except Exception:  # noqa: BLE001
+                pass
+        rem(y, u, v)
     after = yuv_to_rgb(y, u, v, full)
     return before, after
 
