@@ -90,8 +90,10 @@ class BatchWorker(QThread):
     log = Signal(str)
     finished_all = Signal(int, int, float)
 
-    def __init__(self, kind, jobs, out_dir, strip, method, force_mp4, wm=None):
+    def __init__(self, kind, jobs, out_dir, strip, method, force_mp4, wm=None, img_fmt=None, img_quality=92):
         super().__init__()
+        self.img_fmt = img_fmt            # v3.6: None = giữ định dạng gốc, hoặc ".jpg" / ".png" / ".webp" / ".gif"
+        self.img_quality = img_quality
         self.wm = wm                # (logo RGBA, WatermarkSettings) hoặc None
         self.kind = kind
         self.jobs = jobs            # list of (index, Item snapshot dict)
@@ -122,20 +124,24 @@ class BatchWorker(QThread):
             if geo is not None and self.method == "inpaint":
                 geo = None
             try:
-                new_ext = ".mp4" if (self.kind == "video" and self.force_mp4) else None
+                if self.kind == "video":
+                    new_ext = ".mp4" if self.force_mp4 else None
+                else:
+                    new_ext = self.img_fmt
                 dst = batch.output_path(src, job.get("base"), self.out_dir, new_ext)
                 before = IF.scan_metadata(src)
                 if self.kind == "video":
                     geo = batch.process_video_file(
                         src, dst, opts, self.strip,
                         progress=lambda f, s: self.file_progress.emit(f, s),
-                        cancel=lambda: self._cancel, log=self.log.emit, geo=geo)
+                        cancel=lambda: self._cancel, log=self.log.emit, geo=geo, wm=self.wm)
                 else:
                     self.file_progress.emit(0.3, "Đang xử lý…")
                     post = None
                     if self.wm:
                         post = lambda o, wm=self.wm: EO.compose_watermark(o, wm[0], wm[1])  # noqa: E731
-                    geo = batch.process_image_file(src, dst, opts, self.strip, geo, post=post)
+                    q = self.img_quality if self.img_fmt in (".jpg", ".webp") else 95
+                    geo = batch.process_image_file(src, dst, opts, self.strip, geo, post=post, quality=q)
                     self.file_progress.emit(1.0, "Xong")
                 after = IF.scan_metadata(dst)
                 if geo.found:
@@ -148,7 +154,7 @@ class BatchWorker(QThread):
                     state, detail = "Đã vá vùng", "theo khung thủ công"
                 else:
                     state, detail = "Không thấy logo", "giữ nguyên ảnh/khung hình"
-                if self.wm and self.kind == "image":
+                if self.wm:
                     detail += ", đã chèn logo riêng"
                 meta = ""
                 if self.strip:
@@ -245,8 +251,9 @@ class LogoDialog(QDialog):
             lay.addWidget(sl, r, 1)
             lay.addWidget(vl, r, 2)
             self.sliders[key] = sl
-        tip = QLabel("Logo hiện ngay trên khung xem trước mỗi khi bạn đổi vị trí, độ đậm, kích thước hay cách mép. "
-                     "Khi bấm \"Bắt đầu xử lý ảnh\", logo được chèn vào mọi ảnh đã tích chọn (sau khi gỡ logo Gemini).")
+        tip = QLabel("Logo hiện ngay trên khung xem trước mỗi khi bạn đổi vị trí, độ đậm, kích thước hay cách mép "
+                     "(video: trên khung hình đang xem). "
+                     "Khi bấm \"Bắt đầu xử lý\", logo được chèn vào mọi tệp đã tích chọn (sau khi gỡ logo Gemini).")
         tip.setObjectName("Hint")
         tip.setWordWrap(True)
         lay.addWidget(tip, 6, 0, 1, 3)
@@ -421,7 +428,7 @@ class Canvas(QWidget):
                                           self.HANDLE, self.HANDLE))
         # label
         p.setPen(QColor("#E5E7EB"))
-        tag = "SAU KHI XỬ LÝ" if (self.show_after and self.after is not None) else "ẢNH GỐC"
+        tag = "SAU KHI XỬ LÝ" if (self.show_after and self.after is not None) else getattr(self, "orig_tag", "ẢNH GỐC")
         p.fillRect(QRectF(8, 8, 120, 22), QColor(0, 0, 0, 150))
         p.drawText(QRectF(8, 8, 120, 22), Qt.AlignCenter, tag)
 
@@ -633,7 +640,7 @@ class MediaTab(QWidget):
         top.addStretch(1)
         self.btn_before = QToolButton()
         self.btn_before.setObjectName("Seg")
-        self.btn_before.setText("Ảnh gốc")
+        self.btn_before.setText("Ảnh gốc" if is_img else "Bản gốc")
         self.btn_before.setCheckable(True)
         self.btn_before.setChecked(True)
         self.btn_after = QToolButton()
@@ -658,6 +665,7 @@ class MediaTab(QWidget):
         rl.addLayout(top)
 
         self.canvas = Canvas()
+        self.canvas.orig_tag = "ẢNH GỐC" if is_img else "BẢN GỐC"
         self.canvas.boxChanged.connect(self._on_box_changed)
         # v2.3: thanh trượt ngang + dọc để tới nhanh vùng cần định vị khi phóng to
         self.canvas_frame = ScrollFrame(self.canvas, self.canvas.image_size)
@@ -730,11 +738,12 @@ class MediaTab(QWidget):
             row2.addWidget(b)
             self.manual_widgets.append(b)
         row2.addStretch(1)
-        if is_img:
-            self.btn_logo = QPushButton("Chèn logo…")
-            self.btn_logo.setToolTip("Chèn thêm logo của bạn vào ảnh kết quả (chọn tệp, vị trí, độ mờ, kích thước)")
-            self.btn_logo.clicked.connect(lambda: LogoDialog(self).exec())
-            row2.addWidget(self.btn_logo)
+        # v3.6: chèn logo riêng cho cả ảnh lẫn video
+        self.btn_logo = QPushButton("Chèn logo…")
+        self.btn_logo.setToolTip("Chèn thêm logo của bạn vào " + ("ảnh" if is_img else "video") +
+                                 " kết quả (chọn tệp, vị trí, độ mờ, kích thước)")
+        self.btn_logo.clicked.connect(lambda: LogoDialog(self).exec())
+        row2.addWidget(self.btn_logo)
         row2.addWidget(self.btn_prev)
         g.addLayout(row2, 2, 0, 1, 6)
         tip = QLabel("Thủ công: kéo khung xanh vào đúng ngôi sao, kéo góc để đổi cỡ; phím mũi tên dịch 1 px "
@@ -1150,7 +1159,7 @@ class MediaTab(QWidget):
             self.make_after()                       # chưa có kết quả: tạo một lần, lần sau tức thì
 
     def _show_after(self, out):
-        wm = self.wm_active() if self.kind == "image" else None
+        wm = self.wm_active()
         img = EO.compose_watermark(out, wm[0], wm[1]) if wm else out
         self.canvas.set_after(np_to_qimage(img))
         self.btn_after.setChecked(True)
@@ -1226,8 +1235,7 @@ class MediaTab(QWidget):
             if it is not self.current:
                 return
             out, g = r
-            if self.kind == "image":
-                self._after_base = (it, out)         # kết quả chưa chèn logo riêng (v3.2)
+            self._after_base = (it, out)             # kết quả chưa chèn logo riêng (v3.2; video từ v3.6)
             self._show_after(out)
 
         def fail(msg):
@@ -1380,6 +1388,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.worker: BatchWorker | None = None
         self._build()
+        self._sync_fmt_widgets()          # v3.6: đúng ô định dạng cho tab đang mở
         self.resize(1320, 820)
 
     def _build(self):
@@ -1458,6 +1467,29 @@ class MainWindow(QMainWindow):
         self.cmb_vfmt.addItem("Video: xuất MP4 (H.264)", True)
         self.cmb_vfmt.setCurrentIndex(1 if self.settings.value("force_mp4", "false") in ("true", True) else 0)
         bl.addWidget(self.cmb_vfmt, 1, 4)
+        # v3.6: định dạng ảnh đầu ra (tab Ảnh) + chất lượng cho JPG/WebP
+        self.cmb_ifmt = QComboBox()
+        for label, ext in (("Ảnh: giữ định dạng gốc", None), ("Ảnh: JPG", ".jpg"), ("Ảnh: PNG", ".png"),
+                           ("Ảnh: WebP", ".webp"), ("Ảnh: GIF", ".gif")):
+            self.cmb_ifmt.addItem(label, ext)
+        self.cmb_ifmt.setCurrentIndex(max(0, self.cmb_ifmt.findData(self.settings.value("img_fmt", "") or None)))
+        bl.addWidget(self.cmb_ifmt, 1, 4)
+        self.iq_box = QWidget()
+        iql = QHBoxLayout(self.iq_box)
+        iql.setContentsMargins(0, 0, 0, 0)
+        iql.addWidget(QLabel("Chất lượng"))
+        self.sl_iq = QSlider(Qt.Horizontal)
+        self.sl_iq.setRange(40, 100)
+        self.sl_iq.setValue(int(self.settings.value("img_quality", 90)))
+        self.sl_iq.setToolTip("JPG / WebP: kéo sang trái để giảm dung lượng (chất lượng thấp hơn). "
+                              "90–95 gần như không nhìn thấy khác biệt.")
+        self.lbl_iq = QLabel(str(self.sl_iq.value()))
+        self.lbl_iq.setMinimumWidth(28)
+        self.sl_iq.valueChanged.connect(lambda v: self.lbl_iq.setText(str(v)))
+        iql.addWidget(self.sl_iq, 1)
+        iql.addWidget(self.lbl_iq)
+        bl.addWidget(self.iq_box, 1, 5)
+        self.cmb_ifmt.currentIndexChanged.connect(lambda *_: self._sync_fmt_widgets())
 
         self.btn_start = QPushButton("Bắt đầu xử lý ảnh")
         self.btn_start.setObjectName("Primary")
@@ -1519,7 +1551,18 @@ class MainWindow(QMainWindow):
         self.bottom.setVisible(isinstance(w, MediaTab))
         if isinstance(w, WebTab):
             w.activate()
+        self._sync_fmt_widgets()
         self.refresh_start_label()
+
+    def _sync_fmt_widgets(self):
+        """Tab Ảnh: chọn định dạng ảnh (+ chất lượng cho JPG/WebP); tab Video: định dạng video."""
+        if not hasattr(self, "cmb_ifmt") or not hasattr(self, "tabs"):
+            return
+        tab = self.tabs.currentWidget()
+        img = isinstance(tab, MediaTab) and tab.kind == "image"
+        self.cmb_vfmt.setVisible(not img)
+        self.cmb_ifmt.setVisible(img)
+        self.iq_box.setVisible(img and self.cmb_ifmt.currentData() in (".jpg", ".webp"))
 
     def refresh_start_label(self):
         if not hasattr(self, "btn_start") or not hasattr(self, "tabs"):
@@ -1587,6 +1630,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("out_dir", out)
         self.settings.setValue("strip_meta", self.chk_meta.isChecked())
         self.settings.setValue("force_mp4", bool(self.cmb_vfmt.currentData()))
+        self.settings.setValue("img_fmt", self.cmb_ifmt.currentData() or "")
+        self.settings.setValue("img_quality", self.sl_iq.value())
         jobs = tab.jobs()
         if not jobs:
             QMessageBox.information(self, APP_NAME, "Chưa tích chọn tệp nào. Hãy tích vào ô cạnh tên tệp (hoặc 'Chọn tất cả').")
@@ -1597,7 +1642,8 @@ class MainWindow(QMainWindow):
         self.prog_file.setValue(0)
         self.worker = BatchWorker(tab.kind, jobs, out, self.chk_meta.isChecked(),
                                   tab.cmb_method.currentData(), bool(self.cmb_vfmt.currentData()),
-                                  wm=tab.wm_active() if tab.kind == "image" else None)
+                                  wm=tab.wm_active(), img_fmt=self.cmb_ifmt.currentData(),
+                                  img_quality=self.sl_iq.value())
         self._tab_running = tab
         self.worker.file_started.connect(lambda i: tab.set_item_status(i, "Đang xử lý…"))
         self.worker.file_progress.connect(self._on_file_progress)

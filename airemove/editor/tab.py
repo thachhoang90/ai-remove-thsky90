@@ -45,10 +45,10 @@ DARK_QSS = """
   background: transparent; border: none; }
 #EditorTab QFrame#Panel { background: #1C1F26; border: 1px solid #2A2F3A; border-radius: 10px; }
 #EditorTab QFrame#TopBar { background: #1C1F26; border: 1px solid #2A2F3A; border-radius: 10px; }
-#EditorTab QToolBox::tab { background: #232733; color: #C7D2FE; border-radius: 8px; padding: 2px 10px;
-  min-height: 30px; font-weight: 700; font-size: 11pt; }
-#EditorTab QToolBox::tab:selected { background: #4F46E5; color: #FFFFFF; }
-#EditorTab QToolBox::tab:hover { background: #2E3445; }
+#EditorTab QToolBox::tab { background: #312E81; color: #FFFFFF; border: 1px solid #818CF8; border-radius: 8px;
+  padding: 2px 10px; min-height: 30px; font-weight: 800; font-size: 11.5pt; }
+#EditorTab QToolBox::tab:selected { background: #6366F1; color: #FFFFFF; border: 2px solid #C7D2FE; }
+#EditorTab QToolBox::tab:hover { background: #4338CA; border-color: #A5B4FC; }
 #EditorTab QPushButton, #EditorTab QToolButton { background: #262B36; color: #E5E7EB; border: 1px solid #343B48;
   border-radius: 8px; padding: 7px 12px; font-weight: 600; font-size: 10.5pt; }
 #EditorTab QPushButton:hover, #EditorTab QToolButton:hover { border-color: #6366F1; background: #2D3340; }

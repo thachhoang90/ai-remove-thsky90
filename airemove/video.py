@@ -552,6 +552,64 @@ class FrameRemover:
         if best is not None:
             _, self.beta, self.eblur, self.A_vote = best
 
+    def restore_patch(self, rgb: np.ndarray, k: float) -> np.ndarray:
+        """RGB patch around the logo -> restored patch (uint8)."""
+        from . import restore as R
+        lx, ly, s = self.local
+        g = E.Geometry(lx, ly, s, strength=float(k), variant="v1", sharp=float(self.beta), found=True)
+        A, eb = self.alpha_for(k)
+        out = R.remove(rgb, g, self.seam, white=self.white_rgb, edge_blur=eb, alpha=A)
+        out = self._match_grain(out, k)
+        return self._smooth_band(out)
+
+    def _band_masks(self):
+        if getattr(self, "_bands", None) is None:
+            from . import restore as R
+            _, seam, _, _ = R.seam_regions(self.A_tpl, self.pl)
+            band = cv2.GaussianBlur(cv2.dilate(seam, np.ones((3, 3), np.uint8)).astype(np.float32), (0, 0), 0.8)
+            ring = ((cv2.dilate(seam, np.ones((13, 13), np.uint8)) > 0) & ~(cv2.dilate(seam, np.ones((5, 5), np.uint8)) > 0)
+                    & (self.A_tpl < 0.002))
+            self._bands = (np.clip(band, 0, 1), seam > 0, ring)
+        return self._bands
+
+    def _smooth_band(self, out: np.ndarray) -> np.ndarray:
+        """v3.6: the encoder of the original clip leaves ringing around the sharp
+        logo edge; the reverse blend amplifies it and a faint, "busy" outline
+        can stay visible in some scenes.  Where the clip shows that (see
+        tune_band) the thin outline band gets an edge-preserving smoothing."""
+        w = getattr(self, "band_w", 0.0)
+        if w <= 0:
+            return out
+        band = self._band_masks()[0]
+        if band.shape != out.shape[:2]:
+            return out
+        sm = cv2.bilateralFilter(out, 5, 14.0, 1.5).astype(np.float32)
+        wt = (band * w)[..., None]
+        return np.clip(out.astype(np.float32) * (1 - wt) + sm * wt + 0.5, 0, 255).astype(np.uint8)
+
+    def tune_band(self, crops, ks) -> None:
+        """How much busier is the outline band than its surroundings after the
+        restoration?  Clean results (ratio ~1) are left exactly as they are;
+        the smoothing is blended in only as far as the excess requires."""
+        _, bmask, ring = self._band_masks()
+        self.band_w = 0.0
+        num = den = 0.0
+        n = 0
+        for P, k in zip(crops, ks):
+            if not (np.isfinite(k) and k > 0.2):
+                continue
+            o = self.restore_patch(P, k).astype(np.float32)
+            L = 0.299 * o[..., 0] + 0.587 * o[..., 1] + 0.114 * o[..., 2]
+            hp = np.abs(L - cv2.GaussianBlur(L, (0, 0), 1.0))
+            num += float(hp[bmask].mean())
+            den += float(hp[ring].mean())
+            n += 1
+        if n < 8 or den <= 0:
+            return
+        r = num / den
+        self.band_ratio = r
+        self.band_w = float(np.clip((r - 1.06) / 0.22, 0.0, 0.85))
+
     def _match_grain(self, out: np.ndarray, k: float) -> np.ndarray:
         """The reverse blend divides by (1 - a): codec noise inside the logo is
         amplified ~1.4-2x and the star area "boils" during playback.  An
@@ -574,13 +632,14 @@ class FrameRemover:
         joined from generations with different logos), else the clip's map."""
         groups = getattr(self, "groups", None)
         if groups:
-            c, A = min(groups, key=lambda gr: abs(np.log(max(k, 1e-3) / gr[0])))
+            c, A, bw = min(groups, key=lambda gr: abs(np.log(max(k, 1e-3) / gr[0])))
+            self.band_w = bw
             return A, 0.0
         if getattr(self, "outline_corr", 0.0) > 0:
             return self.A_vote, 0.0
         return None, self.eblur
 
-    def calibrate_outline(self, crops, ks) -> None:
+    def calibrate_outline(self, crops, ks, final: bool = False) -> None:
         """Fine-tune the logo outline from the clip itself (v3.5).
 
         The logo stands still while the picture moves: after the reverse blend
@@ -603,7 +662,14 @@ class FrameRemover:
             if not (np.isfinite(k) and k > 0.2):
                 continue
             a = np.clip(A * k, 0.0, 0.92)[..., None]
-            res = (P.astype(np.float32) - a * wv) / (1.0 - a)
+            if final:
+                # measured on the finished frame (all clean-up steps included):
+                # only what the full pipeline still leaves behind is corrected
+                lx, ly, s = self.local
+                g = E.Geometry(lx, ly, s, strength=float(k), variant="v1", sharp=float(self.beta), found=True)
+                res = R.remove(P, g, self.seam, white=self.white_rgb, alpha=A).astype(np.float32)
+            else:
+                res = (P.astype(np.float32) - a * wv) / (1.0 - a)
             vo, vi, wo = R.cross_seam(res, u, outside, inside)
             pred = vo * wo + vi * (1.0 - wo)
             hr = wv - pred
@@ -651,6 +717,11 @@ class FrameRemover:
             self.calibrate_outline([frames[i] for i in sel], [ks[i] for i in sel])
         except Exception:  # noqa: BLE001
             pass
+        try:
+            sub = sel[::max(1, len(sel) // 60)]
+            self.tune_band([frames[i] for i in sub], [ks[i] for i in sub])
+        except Exception:  # noqa: BLE001
+            self.band_w = 0.0
         return {i: (ks[i], kv_all[i][1]) for i in idx}
 
     def plateau_k(self, crops) -> float:
@@ -682,11 +753,7 @@ class FrameRemover:
             k = float(np.clip(kk * getattr(self, "k_factor", 1.0), 0.3, 1.5)) if (tr >= 0.3 and np.isfinite(kk)) else self.k0
         if k <= 0:
             return                                       # no logo on this frame
-        lx, ly, s = self.local
-        g = E.Geometry(lx, ly, s, strength=float(k), variant="v1", sharp=float(self.beta), found=True)
-        A, eb = self.alpha_for(k)
-        out = R.remove(rgb, g, self.seam, white=self.white_rgb, edge_blur=eb, alpha=A)
-        out = self._match_grain(out, k).astype(np.float32)
+        out = self.restore_patch(rgb, k).astype(np.float32)
         Y2, U2, V2 = rgb_to_yuv(out, self.full)
         x0, y0, w, h = self.rbox
         ys = y[y0:y0 + h, x0:x0 + w]
@@ -796,7 +863,8 @@ def scene_scales(src: str, info: VideoInfo, remover: "FrameRemover", cancel=None
         for i, (k, tr) in res.items():
             cs[i], ts[i] = k, tr
         good_g = [res[i][0] for i in res if np.isfinite(res[i][0]) and res[i][1] >= 0.3]
-        groups.append((float(np.median(good_g)) if good_g else remover.k0, remover.A_vote.copy()))
+        groups.append((float(np.median(good_g)) if good_g else remover.k0, remover.A_vote.copy(),
+                       getattr(remover, "band_w", 0.0)))
     remover.groups = groups if len(groups) == 2 else None
     remover.n_groups = len(groups)
 
@@ -951,8 +1019,43 @@ def metadata_args(strip: bool):
     return ["-map_metadata", "1", "-map_metadata:s:v", "1:s:v:0", "-map_metadata:s:a", "1:s:a:0"]
 
 
+class LogoOverlay:
+    """v3.6: the user's own logo (RGBA + editor.ops.WatermarkSettings) blended
+    onto every frame, in RGB, inside its rectangle only (Y/U/V written back
+    where the logo actually covers the picture)."""
+
+    def __init__(self, logo, st, W: int, H: int, full_range: bool):
+        from .editor import ops as EO
+        x, y, lw, lh = EO.watermark_rect((H, W), logo.shape, st)
+        x0, y0 = x - x % 2, y - y % 2
+        x1, y1 = min(W, x + lw + (x + lw) % 2), min(H, y + lh + (y + lh) % 2)
+        self.box = (x0, y0, x1 - x0, y1 - y0)
+        interp = cv2.INTER_AREA if lw < logo.shape[1] else cv2.INTER_CUBIC
+        lg = cv2.resize(logo, (lw, lh), interpolation=interp).astype(np.float32)
+        a = np.zeros((y1 - y0, x1 - x0), np.float32)
+        rgb = np.zeros((y1 - y0, x1 - x0, 3), np.float32)
+        a[y - y0:y - y0 + lh, x - x0:x - x0 + lw] = lg[..., 3] / 255.0 * (st.opacity / 100.0)
+        rgb[y - y0:y - y0 + lh, x - x0:x - x0 + lw] = lg[..., :3]
+        self.a, self.rgb, self.full = a[..., None], rgb, full_range
+        self.m = a > 0.002
+        self.mc = cv2.resize(a, ((x1 - x0) // 2, (y1 - y0) // 2), interpolation=cv2.INTER_AREA) > 0.002
+
+    def __call__(self, y, u, v):
+        x0, y0, w, h = self.box
+        cu = u[y0 // 2:(y0 + h) // 2, x0 // 2:(x0 + w) // 2]
+        cv_ = v[y0 // 2:(y0 + h) // 2, x0 // 2:(x0 + w) // 2]
+        ys = y[y0:y0 + h, x0:x0 + w]
+        base = yuv_to_rgb(ys, cu, cv_, self.full).astype(np.float32)
+        out = base * (1 - self.a) + self.rgb * self.a
+        Y2, U2, V2 = rgb_to_yuv(out, self.full)
+        ys[self.m] = np.clip(np.rint(Y2[self.m]), 0, 255).astype(np.uint8)
+        for c, P in ((cu, U2), (cv_, V2)):
+            small = cv2.resize(P, (c.shape[1], c.shape[0]), interpolation=cv2.INTER_AREA)
+            c[self.mc] = np.clip(np.rint(small[self.mc]), 0, 255).astype(np.uint8)
+
+
 def process_video(src: str, dst: str, opts: E.Options | None = None, strip_metadata=True,
-                  progress=None, cancel=None, log=None, quality="high", geo=None):
+                  progress=None, cancel=None, log=None, quality="high", geo=None, wm=None):
     """Remove the watermark from ``src`` and write ``dst``.
 
     progress(fraction 0..1, text) is called regularly; cancel() -> True aborts.
@@ -982,7 +1085,8 @@ def process_video(src: str, dst: str, opts: E.Options | None = None, strip_metad
     os.makedirs(os.path.dirname(os.path.abspath(dst)) or ".", exist_ok=True)
     ext = os.path.splitext(dst)[1].lower()
 
-    if remover is None:
+    overlay = LogoOverlay(wm[0], wm[1], W, H, info.color_range == "pc") if wm else None
+    if remover is None and overlay is None:
         # nothing to remove: remux (copy streams) so quality is untouched
         args = [ffmpeg_path(), "-y", "-v", "error", "-i", src, "-map", "0:v:0", "-map", "0:a?",
                 "-c", "copy"]
@@ -1002,7 +1106,7 @@ def process_video(src: str, dst: str, opts: E.Options | None = None, strip_metad
         return geo
 
     scales = None
-    if opts.extra.get("scene_adapt", True):
+    if remover is not None and opts.extra.get("scene_adapt", True):
         try:
             scales = scene_scales(src, info, remover, cancel, progress)
         except Cancelled:
@@ -1038,7 +1142,10 @@ def process_video(src: str, dst: str, opts: E.Options | None = None, strip_metad
             y, u, vv = _split_yuv(arr, W, H)
             y = y.copy(); u = u.copy(); vv = vv.copy()
             sc = float(scales[min(n, len(scales) - 1)]) if scales is not None else None
-            remover(y, u, vv, sc)
+            if remover is not None:
+                remover(y, u, vv, sc)
+            if overlay is not None:
+                overlay(y, u, vv)
             enc.stdin.write(y.tobytes())
             enc.stdin.write(u.tobytes())
             enc.stdin.write(vv.tobytes())

@@ -133,10 +133,10 @@ def save(li: LoadedImage, frames: list[np.ndarray], path: str, strip_metadata: b
             if not strip_metadata and li.xmp:
                 kw["xmp"] = li.xmp if isinstance(li.xmp, (bytes, str)) else str(li.xmp)
             if len(ims) > 1:
-                ims[0].save(tmp, "WEBP", save_all=True, append_images=ims[1:], quality=95,
+                ims[0].save(tmp, "WEBP", save_all=True, append_images=ims[1:], quality=jpeg_quality,
                             method=4, duration=li.durations, loop=li.loop, **kw)
             else:
-                ims[0].save(tmp, "WEBP", quality=95, method=4, **kw)
+                ims[0].save(tmp, "WEBP", quality=jpeg_quality, method=4, **kw)
         elif ext in (".heic", ".heif"):
             if not HAS_HEIF:
                 raise RuntimeError("Thiếu bộ mã HEIF")

@@ -59,7 +59,8 @@ def output_path(src: str, base: str | None, out_dir: str, new_ext: str | None = 
 
 
 def process_image_file(src: str, dst: str, opts: E.Options | None = None,
-                       strip_metadata: bool = True, geo: E.Geometry | None = None, post=None):
+                       strip_metadata: bool = True, geo: E.Geometry | None = None, post=None,
+                       quality: int = 95):
     """Returns the Geometry that was used (geo.found tells if a logo was removed).
 
     ``post``: optional function applied to every finished frame before saving
@@ -84,7 +85,7 @@ def process_image_file(src: str, dst: str, opts: E.Options | None = None,
         outs = [apply_geometry(fr, geo, opts) for fr in frames]
     if post is not None:
         outs = [post(o) for o in outs]
-    IF.save(li, outs, dst, strip_metadata)
+    IF.save(li, outs, dst, strip_metadata, jpeg_quality=quality)
     return geo
 
 
@@ -93,8 +94,8 @@ def apply_geometry(rgb: np.ndarray, geo: E.Geometry, opts: E.Options):
 
 
 def process_video_file(src, dst, opts=None, strip_metadata=True, progress=None,
-                       cancel=None, log=None, geo=None):
-    return process_video(src, dst, opts, strip_metadata, progress, cancel, log, geo=geo)
+                       cancel=None, log=None, geo=None, wm=None):
+    return process_video(src, dst, opts, strip_metadata, progress, cancel, log, geo=geo, wm=wm)
 
 
 def is_video(path: str) -> bool:
